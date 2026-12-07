@@ -323,7 +323,6 @@ function ensureOccupation(){
   if (String(state.bossFloors["점령전보상"]) !== "4") { state.bossFloors["점령전보상"] = "4"; changed = true; }
   return changed;
 }
-if (ensureOccupation() || ensureGroups() || ensureBossDrops()) save();
 if (queryDb) state.firebaseUrl = queryDb;
 if (queryRoom) state.room = queryRoom;
 function payload(){
@@ -334,7 +333,8 @@ function payload(){
     history, dps:state.dps||[], dpsByBoss:state.dpsByBoss||{}, bossFloors:state.bossFloors||{},
     groups:state.groups||[], groupItems:state.groupItems||{}, bossDrops:state.bossDrops||{},
     bossGroups:state.bossGroups||[], bossGroupOf:state.bossGroupOf||{}, places:state.places||[], removedFloors:state.removedFloors||[],
-    schedule:state.schedule||null, schedules:state.schedules||[], firebaseUrl:state.firebaseUrl, room:state.room, rev:state.rev||1
+    schedule:state.schedule||null, schedules:state.schedules||[], firebaseUrl:state.firebaseUrl, room:state.room, rev:state.rev||1,
+    updatedAt:state.updatedAt||0
   };
   if (history.length || allowEmptyHistory) body.historyCount = history.length;
   return body;
@@ -351,82 +351,108 @@ function cloudUrl(){
   const room = (state.room||"guild").replace(/[.#$\[\]]/g,"-");
   return base ? base + "/guild-ledger/" + encodeURIComponent(room) + ".json" : "";
 }
+const SETTING_KEYS = ["guild","members","bosses","rewards","leader","vice","vice2","bossFloors","groups","groupItems","bossDrops","places","removedFloors","bossGroups","bossGroupOf"];
+function looksEmpty(doc){
+  if (!doc) return true;
+  const members = Array.isArray(doc.members) ? doc.members.length : 0;
+  const rewards = Array.isArray(doc.rewards) ? doc.rewards.length : 0;
+  const bosses = Array.isArray(doc.bosses) ? doc.bosses.filter(b => b && b !== "악몽 보스").length : 0;
+  return members + rewards + bosses === 0;
+}
+function isOfficerPhone(){
+  return leadMode && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+function applyCloud(remote){
+  const localHistory = Array.isArray(state.history) ? state.history.slice() : [];
+  const remoteHistory = Array.isArray(remote.history) ? remote.history : null;
+  const firebaseUrl = state.firebaseUrl;
+  const room = state.room;
+  Object.assign(state, remote);
+  if (!state.firebaseUrl && firebaseUrl) state.firebaseUrl = firebaseUrl;
+  if (!state.room && room) state.room = room;
+  if (!remoteHistory) state.history = localHistory;
+  else if (!remoteHistory.length && localHistory.length && remote.historyCount == null) state.history = localHistory;
+  else state.history = remoteHistory;
+  if (!Array.isArray(state.rewards)) state.rewards = [];
+  if (!Array.isArray(state.members)) state.members = [];
+  if (!Array.isArray(state.bosses)) state.bosses = [];
+  if (!state.bossFloors) state.bossFloors = {};
+  if (!state.dpsByBoss) state.dpsByBoss = {};
+  if (!Array.isArray(state.history)) state.history = [];
+  if (!Array.isArray(state.schedules)) state.schedules = [];
+  if (!Array.isArray(state.places)) state.places = [];
+  if (!Array.isArray(state.removedFloors)) state.removedFloors = [];
+  localStorage.setItem(KEY, JSON.stringify(state));
+  const title = document.getElementById("title");
+  if (title) title.textContent = state.guild || "우리 길드";
+  adoptSchedule();
+  fillSelects();
+  renderPeople();
+  renderHistory();
+  renderMemberView();
+  showSchedule();
+  trySpin();
+  if (leadMode) renderSettings();
+}
 async function pushCloud(){
   const url = cloudUrl();
   if (!url || pushing) return;
   pushing = true;
   try {
-    const body = payload();
     const cur = await fetch(url);
     const remote = cur.ok ? await cur.json() : null;
-    const remoteHistory = remote && Array.isArray(remote.history) ? remote.history : [];
-    if (!body.history.length && remoteHistory.length && !allowEmptyHistory) {
-      state.history = remoteHistory;
-      body.history = remoteHistory;
-      body.historyCount = remoteHistory.length;
-    } else if (body.history.length) allowEmptyHistory = false;
-    const richness = doc => (doc && Array.isArray(doc.members) ? doc.members.length : 0) * 10 + (doc && Array.isArray(doc.rewards) ? doc.rewards.length : 0) * 5 + (doc && Array.isArray(doc.bosses) ? doc.bosses.filter(b => b !== "악몽 보스").length : 0);
-    if (remote && richness(remote) > richness(body)) {
-      const keepHistory = body.history.length > remoteHistory.length ? body.history : remoteHistory;
-      Object.assign(state, remote);
-      state.history = keepHistory;
-      if (!Array.isArray(state.rewards)) state.rewards = [];
-      if (!Array.isArray(state.members)) state.members = [];
-      if (!Array.isArray(state.schedules)) state.schedules = [];
-      localStorage.setItem(KEY, JSON.stringify(state));
-      document.getElementById("title").textContent = state.guild || "우리 길드";
-      renderHistory();
-      renderMemberView();
-      if (leadMode) renderSettings();
+    if (remote && looksEmpty(state) && !looksEmpty(remote)) {
+      applyCloud(remote);
       pushing = false;
       return;
     }
+    if (leadMode && remote && (remote.updatedAt||0) > (state.updatedAt||0)) {
+      applyCloud(remote);
+      pushing = false;
+      return;
+    }
+    const remoteHistory = remote && Array.isArray(remote.history) ? remote.history : [];
+    if (!leadMode && remote && !looksEmpty(remote)) {
+      SETTING_KEYS.forEach(k => { if (remote[k] !== undefined) state[k] = remote[k]; });
+    }
+    if (!state.history.length && remoteHistory.length && !allowEmptyHistory) state.history = remoteHistory;
+    else if (state.history.length) allowEmptyHistory = false;
+    state.updatedAt = Date.now();
+    state.rev = Math.max(state.rev||1, remote && remote.rev || 0) + 1;
     await fetch(url, {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload())});
+    localStorage.setItem(KEY, JSON.stringify(state));
+    if (!leadMode && document.getElementById("guildName")) renderSettings();
   } catch (e) {}
   pushing = false;
 }
 async function pullCloud(){
   const url = cloudUrl();
-  if (!url || spinning) return;
+  if (!url || spinning || pushing) return;
   try {
     const res = await fetch(url);
     if (!res.ok) return;
     const remote = await res.json();
-    if (!remote || (remote.rev||0) <= (state.rev||0)) return;
-    if (!Array.isArray(remote.members) && !Array.isArray(remote.bosses)) return;
+    if (!remote || typeof remote !== "object") return;
+    if (looksEmpty(remote) && !looksEmpty(state)) return;
+    const newer = (remote.updatedAt||0) > (state.updatedAt||0);
+    if (!newer && (remote.updatedAt || (remote.rev||0) <= (state.rev||0))) return;
     const localHistory = Array.isArray(state.history) ? state.history.slice() : [];
-    const localMembers = Array.isArray(state.members) ? state.members.slice() : [];
-    const localRewards = Array.isArray(state.rewards) ? state.rewards.slice() : [];
-    const localBosses = Array.isArray(state.bosses) ? state.bosses.slice() : [];
-    const remoteHistory = Array.isArray(remote.history) ? remote.history : null;
-    Object.assign(state, remote);
-    if ((remote.members||[]).length < localMembers.length) state.members = localMembers;
-    if ((remote.rewards||[]).length < localRewards.length) state.rewards = localRewards;
-    if ((remote.bosses||[]).length < localBosses.length) state.bosses = localBosses;
-    let restoreHistory = false;
-    if (!remoteHistory) {
+    applyCloud(remote);
+    if ((!remote.history || !remote.history.length) && localHistory.length && remote.historyCount == null) {
       state.history = localHistory;
-      restoreHistory = localHistory.length > 0;
-    } else if (!remoteHistory.length && localHistory.length && remote.historyCount == null) {
-      state.history = localHistory;
-      restoreHistory = true;
-    } else state.history = remoteHistory;
-    if (!state.rewards) state.rewards = [];
-    if (!state.dpsByBoss) state.dpsByBoss = {};
-    if (!state.bossFloors) state.bossFloors = {};
-    if (!Array.isArray(state.history)) state.history = [];
-    if (!Array.isArray(state.schedules)) state.schedules = [];
-    const madeGroups = ensureGroups();
-    if (restoreHistory || ensureOccupation() || madeGroups) save();
-    else localStorage.setItem(KEY, JSON.stringify(state));
-    adoptSchedule();
-    fillSelects();
-    renderPeople();
-    renderHistory();
-    renderMemberView();
-    showSchedule();
-    trySpin();
+      save();
+    } else if (ensureOccupation() || ensureGroups() || ensureBossDrops()) save();
   } catch (e) {}
+}
+async function bootCloud(){
+  if (isOfficerPhone() && !looksEmpty(state)) {
+    state.updatedAt = Date.now();
+    await pushCloud();
+  } else await pullCloud();
+  if (ensureOccupation() || ensureGroups() || ensureBossDrops()) {
+    if (isOfficerPhone()) save();
+    else localStorage.setItem(KEY, JSON.stringify(state));
+  }
 }
 function uid(){ return Math.random().toString(36).slice(2,10); }
 function pad(n){ return String(n).padStart(2,"0"); }
@@ -1795,6 +1821,7 @@ showSchedule();
 tickClock();
 setInterval(tickClock, 1000);
 setInterval(pullCloud, 4000);
+bootCloud();
 (function(){
   const hit = document.getElementById("catHit");
   const canvas = document.getElementById("catEyes");
